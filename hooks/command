@@ -3,11 +3,72 @@ set -euo pipefail
 
 echo "--- Sending Samson webhook"
 
-url=${BUILDKITE_PLUGIN_SAMSON_DEPLOY_URL?}
+url=${BUILDKITE_PLUGIN_SAMSON_DEPLOY_URL:-}
+base_url=${BUILDKITE_PLUGIN_SAMSON_DEPLOY_BASE_URL:-}
+token_env=${BUILDKITE_PLUGIN_SAMSON_DEPLOY_TOKEN_ENV:-SAMSON_WEBHOOK_TOKEN}
 
-if [[ "${BUILDKITE_PLUGIN_SAMSON_DEPLOY_DEBUG:-false}" =~ (true|on|1) ]] ; then
-  echo "--- :hammer: Enabling debug mode"
-  set -x
+if [[ "$token_env" =~ ^[0-9a-f]{32}$ ]] ; then
+  echo "+++ :warning: token_env must name an environment variable, not hold the token" >&2
+  exit 1
+fi
+
+if [[ ! "$token_env" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] ; then
+  echo "+++ :warning: token_env is not a valid environment variable name" >&2
+  exit 1
+fi
+
+if [[ -n "$url" && -n "$base_url" ]] ; then
+  echo "+++ :warning: Set either url or base_url, not both" >&2
+  exit 1
+fi
+
+if [[ -n "$url" && -n "${BUILDKITE_PLUGIN_SAMSON_DEPLOY_TOKEN_ENV:-}" ]] ; then
+  echo "+++ :warning: token_env only applies with base_url; url already contains the token" >&2
+  exit 1
+fi
+
+if [[ -n "${BUILDKITE_PLUGIN_SAMSON_DEPLOY_TOKEN_ENV:-}" ]] ; then
+  token_var="The environment variable named by token_env"
+else
+  token_var="The SAMSON_WEBHOOK_TOKEN environment variable"
+fi
+
+if [[ -n "$url" ]] ; then
+  echo "+++ :warning: url is deprecated; set base_url and keep the token in an environment variable" >&2
+
+  if [[ ! "$url" =~ ^https://[^[:space:][:cntrl:]]+$ ]] ; then
+    echo "+++ :warning: url must start with https:// and contain no spaces" >&2
+    exit 1
+  fi
+
+  token=""
+  if [[ "$url" =~ /integrations/buildkite/([^/?#]+) ]] ; then
+    token=${BASH_REMATCH[1]}
+  fi
+else
+  if [[ -z "$base_url" ]] ; then
+    echo "+++ :warning: Set base_url, or url" >&2
+    exit 1
+  fi
+
+  if [[ ! "$base_url" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?/?$ ]] ; then
+    echo "+++ :warning: base_url must be https:// and a host name, such as https://samson.example.com" >&2
+    exit 1
+  fi
+
+  token=$(printenv "$token_env" || true)
+  if [[ -z "$token" ]] ; then
+    echo "+++ :warning: ${token_var} is empty or not set" >&2
+    exit 1
+  fi
+
+  if [[ ! "$token" =~ ^[0-9a-f]{32}$ ]] ; then
+    echo "+++ :warning: ${token_var} must hold a 32-character lowercase hex token" >&2
+    exit 1
+  fi
+
+  url="${base_url%/}/integrations/buildkite/${token}"
+  echo "Sending to ${base_url%/} with the token from ${token_env}"
 fi
 
 headers=( "-H" "HTTP_X_BUILDKITE_EVENT: build.finished" "-H" "Content-Type: application/json")
@@ -44,14 +105,28 @@ payload=$(jq -n --arg id "$BUILDKITE_BUILD_ID" \
   "sender": null
 }')
 
+# Pass the URL, which holds the token, on stdin, so it stays out of the
+# process list. Pipe it rather than use a here-string, which bash before
+# 5.1 writes to a temporary file. Escape it for a quoted value in curl's
+# config format.
+config_url=${url//\\/\\\\}
+config_url=${config_url//\"/\\\"}
+
 tmpdir="$(mktemp -d)"
-code=$(curl --request POST \
+trap 'rm -rf "$tmpdir"' EXIT
+if ! code=$(printf 'url = "%s"\n' "$config_url" | curl --disable \
+    --proto =https \
+    --request POST \
     --silent \
+    --show-error \
     -o "$tmpdir/samson_output" \
     -w "%{http_code}" \
     "${headers[@]}" \
     -d "${payload}" \
-    "$url")
+    --config -) ; then
+  echo "+++ :warning: Could not send the webhook to Samson" >&2
+  exit 3
+fi
 
 case "$code" in
   2*)
@@ -71,8 +146,12 @@ esac
 if [[ $ret != 0 ]] ; then
   echo "+++ Samson submission"
   echo "HTTP code: $code"
-  cat "$tmpdir/samson_output"
-  echo
+  # The response can echo the request path, which holds the token.
+  body=$(cat "$tmpdir/samson_output" 2>/dev/null || true)
+  if [[ -n "$token" ]] ; then
+    body=${body//"$token"/[REDACTED]}
+  fi
+  printf '%s\n' "$body"
   exit $ret
 else
   echo "--- Samson submission"
